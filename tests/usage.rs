@@ -756,3 +756,35 @@ async fn waking_for_a_used_key_preserves_the_request_wait_budget() {
     assert_eq!(start.elapsed(), Duration::from_secs(30));
     assert_eq!(retry_after, Duration::from_secs(30));
 }
+
+#[tokio::test(start_paused = true)]
+async fn corrected_poll_releases_only_poll_derived_exhaustion() {
+    use orihsus::pool::{Failure, UsageDimension};
+    let pool = pool_with_keys(&["key-a"]);
+    let keys = [Secret::new("key-a")];
+    let clock = FixedClock("2026-08-14T12:00:00Z".parse().unwrap());
+    let full = StaticFetcher(
+        br#"{"usage":{"monthly":{"percent":100,"resetsAt":"2026-09-01T00:00:00Z"}}}"#,
+    );
+    let recovered = StaticFetcher(br#"{"usage":{"rolling":{"percent":0,"resetsAt":"2026-08-14T16:00:00Z"},"weekly":{"percent":0,"resetsAt":"2026-08-20T00:00:00Z"},"monthly":{"percent":0,"resetsAt":"2026-09-01T00:00:00Z"}}}"#);
+    UsageMonitor::poll_once(&full, &clock, 95.0, &keys, &pool).await;
+    assert!(!pool.has_hard_available_key());
+    UsageMonitor::poll_once(&recovered, &clock, 95.0, &keys, &pool).await;
+    assert!(pool.has_hard_available_key());
+
+    let AttemptResult::Selected(selected) = pool.request().next().await else {
+        panic!("expected recovered key")
+    };
+    pool.report_failure(
+        &selected,
+        Failure::UsageLimit {
+            dimension: UsageDimension::Monthly,
+            cooldown: Duration::from_secs(60),
+        },
+    );
+    UsageMonitor::poll_once(&full, &clock, 95.0, &keys, &pool).await;
+    UsageMonitor::poll_once(&recovered, &clock, 95.0, &keys, &pool).await;
+    assert!(!pool.has_hard_available_key());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(pool.has_hard_available_key());
+}

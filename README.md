@@ -52,7 +52,7 @@ Durations are integer seconds and use a `_seconds` suffix; byte capacities are i
 | `key_failure_handling.breaker_threshold` | integer | no | `5` | Consecutive failures that open a key's circuit breaker. |
 | `key_failure_handling.breaker_cooldown_seconds` | integer | no | `60` | How long an opened key circuit remains unavailable. |
 | `key_failure_handling.max_attempts` | integer | no | `2` | Total attempts across keys for one request; `1` or `2`. |
-| `usage.soft_threshold_percent` | number | no | `95` | Usage percentage above which a key is excluded from new session bindings; in `(0, 100]`. Existing bindings ignore this soft quota. |
+| `usage.soft_threshold_percent` | number | no | `95` | At or above this percentage, new sessions skip the key. Range `(0, 100]`. Crossing this threshold alone preserves existing bindings. |
 | `usage.poll_interval_seconds` | integer | no | `300` | OpenCode Go usage polling interval; at least `30`. |
 | `usage_history_dir` | string (path) | no | `/var/log/orihsus/usage` | Directory for UTC-daily `YYYY-MM-DD.jsonl` usage snapshots. Changes require restart. |
 | `session_routing.state_path` | string (path) | no | `/var/lib/orihsus/session-bindings.sqlite3` | Embedded SQLite database for durable client-session key affinity. Changes require restart. |
@@ -85,7 +85,20 @@ keys:
 
 `GET /v1/status` requires the same bearer gateway token as `/v1/models`. It returns each configured key's optional alias, literal last six characters, health/cooling reason and deadline, latest cached rolling/weekly/monthly usage, the sorted model allowlist, and service version/commit/uptime. Keys are sorted by their displayed suffix. The endpoint never returns a complete upstream key or the gateway token; aliases remain status-only and are not added to audit or usage-history records.
 
-Requests with a client-supplied `x-opencode-session` are durably bound to one upstream key in `session_routing.state_path`. The full session bytes are hashed for storage; the raw header is forwarded unchanged. New sessions exclude keys blocked by hard health or by the configured soft threshold in any usage window, then prefer a known valid future monthly reset over an unknown, invalid, or past reset; among known dates the earliest wins. Equal known dates and the all-unknown case keep pinned fill-first order. A reset is unknown when it is absent, invalid, or in the past; snapshot age alone does not disqualify it. Existing bindings ignore the soft quota but still respect hard failure, breaker, and model-liveness cooldowns. Only a classified `GoUsageLimitError` on this session's own attempt may durably rebind it. A usage-limit cooldown caused by another session makes an existing binding wait or return 429 until its own key is available; it never migrates from pooled health or a poll. A missing header keeps legacy fill-first routing and retries; duplicate, empty, or `Connection`-nominated session headers are rejected before upstream. `/readyz` remains ready when keys are only soft-limited because bound sessions can still use them; hard unavailability still returns 429.
+### Session routing and quota
+
+Requests with a client-supplied `x-opencode-session` are durably bound to one upstream key in `session_routing.state_path`. The gateway hashes the full session bytes for storage and forwards the raw header unchanged.
+
+| Quota condition | New session | Already bound to this key (routing policy) |
+| --- | --- | --- |
+| A usage window reaches the configured soft threshold and still has quota, e.g. 98% used with a 95% threshold | Skip the key. | Keep using the key. |
+| A usage window is exhausted, as confirmed by a current upstream usage report of 100% with a valid future reset or a classified `GoUsageLimitError` | Skip the key until quota resets. | Move to an eligible key on the next attempt with the same session ID. Keep the new binding after the old key recovers. If no replacement is available, retain the binding and return 429. |
+
+An ordinary 429 triggers backoff. The bound session stays on its key.
+
+A complete usage poll can correct a previous poll’s reset time or report replenished quota. Exhaustion confirmed by an upstream request remains effective until its own deadline. Confirmed exhaustion applies to every session bound to that key. Other sessions use this evidence on their next request.
+
+Among eligible keys, new sessions prefer the earliest known valid future monthly reset. Equal dates and the all-unknown case keep fill-first order. Absent, invalid, or past resets count as unknown. Snapshot age alone does not disqualify a reset. Existing bindings respect hard failure, breaker, and model-liveness cooldowns. Requests without a session header keep legacy fill-first routing and retries. The gateway rejects duplicate, empty, or `Connection`-nominated session headers before contacting upstream. `/readyz` remains ready when keys are only soft-limited because bound sessions can still use them. Hard unavailability still returns 429.
 
 Each successful per-key usage response appends one record to `<usage_history_dir>/YYYY-MM-DD.jsonl`, selected by the poll's UTC timestamp. Records contain only the key fingerprint plus `rolling`, `weekly`, and `monthly` status, percent, and reset time; raw keys and monetary estimates are never written. Missing API fields are represented as `null`. Files are not merged or rotated by orihsus. Summarize the last seven UTC days with:
 
