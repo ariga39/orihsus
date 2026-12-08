@@ -199,6 +199,7 @@ struct KeyEntry {
     fingerprint: String,
     status_id: String,
     proactive_until: Option<tokio::time::Instant>,
+    exhausted_until: Option<tokio::time::Instant>,
     cooling_until: Option<tokio::time::Instant>,
     cooling_reason: Option<CoolingReason>,
     /// Selection id that applied the current `cooling_until`, if any. A success
@@ -233,7 +234,11 @@ pub(crate) enum QuotaUpdate {
 
 impl KeyEntry {
     fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.proactive_until.max(self.cooling_until)
+        self.proactive_until.max(self.hard_deadline())
+    }
+
+    fn hard_deadline(&self) -> Option<tokio::time::Instant> {
+        self.exhausted_until.max(self.cooling_until)
     }
 
     fn is_available(&self, now: tokio::time::Instant) -> bool {
@@ -243,11 +248,13 @@ impl KeyEntry {
     /// Hard availability ignores the proactive/soft quota cooldown. It still
     /// includes request failures, breaker claims, and model liveness.
     fn is_hard_available(&self, now: tokio::time::Instant) -> bool {
-        !self.cooling_until.is_some_and(|deadline| deadline > now)
+        !self.hard_deadline().is_some_and(|deadline| deadline > now)
     }
 
     fn reason(&self) -> Option<CoolingReason> {
-        if self.proactive_until > self.cooling_until {
+        if self.exhausted_until.is_some() && self.exhausted_until == self.deadline() {
+            Some(CoolingReason::UsageLimit)
+        } else if self.proactive_until > self.cooling_until {
             Some(CoolingReason::ProactiveUsage)
         } else {
             self.cooling_reason
@@ -313,6 +320,7 @@ pub struct PoolKeyStatus {
 /// (hard plus proactive). Both include the request's model-liveness cooldown.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyHealth {
+    pub quota_exhausted: bool,
     pub hard_available: bool,
     pub soft_available: bool,
     pub hard_recovery: Option<tokio::time::Instant>,
@@ -342,6 +350,7 @@ impl KeyPool {
                 fingerprint: fingerprint(key.as_str()),
                 status_id: key_suffix(key.as_str()),
                 key,
+                exhausted_until: None,
                 proactive_until: None,
                 cooling_until: None,
                 cooling_reason: None,
@@ -387,6 +396,7 @@ impl KeyPool {
                             fingerprint,
                             status_id: key_suffix(key.as_str()),
                             key,
+                            exhausted_until: prev.and_then(|e| e.exhausted_until),
                             proactive_until: prev.and_then(|e| e.proactive_until),
                             cooling_until: prev.and_then(|e| e.cooling_until),
                             cooling_reason: prev.and_then(|e| e.cooling_reason),
@@ -636,7 +646,7 @@ impl KeyPool {
         let model_deadline = model
             .and_then(|model| entry.liveness_cooling.get(model).copied())
             .filter(|deadline| *deadline > now);
-        let hard = entry.cooling_until.filter(|deadline| *deadline > now);
+        let hard = entry.hard_deadline().filter(|deadline| *deadline > now);
         let soft = entry.deadline().filter(|deadline| *deadline > now);
         let combine = |global: Option<tokio::time::Instant>| match (global, model_deadline) {
             (Some(global), Some(model)) => Some(global.max(model)),
@@ -647,6 +657,7 @@ impl KeyPool {
         let hard_recovery = combine(hard);
         let soft_recovery = combine(soft);
         Some(KeyHealth {
+            quota_exhausted: entry.exhausted_until.is_some_and(|until| until > now),
             hard_available: hard_recovery.is_none(),
             soft_available: soft_recovery.is_none(),
             hard_recovery,
@@ -733,14 +744,14 @@ impl KeyPool {
             };
             let previous = (
                 entry.deadline().filter(|deadline| *deadline > now),
-                entry.cooling_until.filter(|deadline| *deadline > now),
+                entry.hard_deadline().filter(|deadline| *deadline > now),
             );
             if !update(entry, now) {
                 return;
             }
             let updated = (
                 entry.deadline().filter(|deadline| *deadline > now),
-                entry.cooling_until.filter(|deadline| *deadline > now),
+                entry.hard_deadline().filter(|deadline| *deadline > now),
             );
             (previous, updated)
         };
@@ -754,11 +765,21 @@ impl KeyPool {
 
     /// A limiting window in a partial sample can only extend the known restriction.
     pub fn report_proactive_cooldown(&self, fingerprint: &str, cooldown: Duration) {
-        self.update_proactive(fingerprint, QuotaUpdate::Extend(cooldown));
+        self.update_proactive(fingerprint, QuotaUpdate::Extend(cooldown), None);
     }
 
-    pub(crate) fn update_proactive(&self, fingerprint: &str, update: QuotaUpdate) {
+    pub(crate) fn update_proactive(
+        &self,
+        fingerprint: &str,
+        update: QuotaUpdate,
+        exhausted: Option<Duration>,
+    ) {
         self.update_key_deadline(fingerprint, move |entry, now| {
+            if let Some(duration) = exhausted {
+                entry.exhausted_until = entry
+                    .exhausted_until
+                    .max(Some(deadline_after(now, duration)));
+            }
             entry.proactive_until = match update {
                 QuotaUpdate::Replace(cooldown) => cooldown.map(|d| deadline_after(now, d)),
                 QuotaUpdate::Extend(duration) => entry
@@ -784,6 +805,7 @@ impl KeyPool {
         match failure {
             Failure::UsageLimit { cooldown, .. } => {
                 let new_deadline = deadline_after(now, cooldown);
+                entry.exhausted_until = entry.exhausted_until.max(Some(new_deadline));
                 if !entry.cooling_until.is_some_and(|d| d > new_deadline) {
                     entry.cooling_until = Some(new_deadline);
                     entry.cooling_reason = Some(CoolingReason::UsageLimit);
@@ -1210,7 +1232,7 @@ impl RequestAttempts {
                     .iter()
                     .find(|e| e.fingerprint == fingerprint)?;
                 let global = if ignore_soft {
-                    entry.cooling_until
+                    entry.hard_deadline()
                 } else {
                     entry.deadline()
                 };

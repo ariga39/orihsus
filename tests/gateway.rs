@@ -6372,23 +6372,23 @@ async fn normal_stream_completion_releases_the_pump_arc_for_audit_flush() {
         "the completed stream's audit record must be flushed on a normal drained shutdown: {content}"
     );
 }
+use orihsus::usage::{Clock, UsageFetchError, UsageFetcher, UsageMonitor};
+
+struct UsageSample(chrono::DateTime<chrono::Utc>, serde_json::Value);
+impl Clock for UsageSample {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.0
+    }
+}
+#[async_trait]
+impl UsageFetcher for UsageSample {
+    async fn fetch(&self, _: &Secret) -> Result<Vec<u8>, UsageFetchError> {
+        Ok(self.1.to_string().into_bytes())
+    }
+}
+
 #[tokio::test]
 async fn quota_reset_restores_status_and_routes_next_chat_to_recovered_key() {
-    use orihsus::usage::{Clock, UsageFetchError, UsageFetcher, UsageMonitor};
-
-    struct Sample(chrono::DateTime<chrono::Utc>, serde_json::Value);
-    impl Clock for Sample {
-        fn now(&self) -> chrono::DateTime<chrono::Utc> {
-            self.0
-        }
-    }
-    #[async_trait]
-    impl UsageFetcher for Sample {
-        async fn fetch(&self, _: &Secret) -> Result<Vec<u8>, UsageFetchError> {
-            Ok(self.1.to_string().into_bytes())
-        }
-    }
-
     let control = Arc::new(MockControl::default());
     let addr = start_mock(control.clone()).await;
     let p = pool(&["test-key-AAAAAA", "test-key-BBBBBB"]);
@@ -6398,7 +6398,7 @@ async fn quota_reset_restores_status_and_routes_next_chat_to_recovered_key() {
     let now: chrono::DateTime<chrono::Utc> = "2026-08-01T12:00:00Z".parse().unwrap();
     for (minutes, percent, days) in [(0, 95, 14), (5, 0, 30)] {
         let time = now + chrono::Duration::minutes(minutes);
-        let sample = Sample(
+        let sample = UsageSample(
             time,
             serde_json::json!({"usage":{
                 "rolling":{"percent":0,"resetsAt":(time + chrono::Duration::hours(5)).to_rfc3339()},
@@ -7000,8 +7000,49 @@ async fn long_session_ids_bind_on_full_bytes_and_invalid_ones_are_rejected() {
     );
 }
 
+#[tokio::test]
+async fn bound_session_keeps_key_at_soft_threshold_and_moves_on_full_usage_poll() {
+    let dir = TempDir::new().unwrap();
+    let control = Arc::new(MockControl::default());
+    let addr = start_mock(control.clone()).await;
+    let p = pool(&["key-1", "key-2"]);
+    let snapshots = UsageSnapshotStore::default();
+    let routing = session_routing_at(&dir.path().join("sessions.sqlite3"), &snapshots);
+    let app = build_router(state_with_session_routing(
+        &p,
+        &queue(4, 4, Duration::from_secs(30)),
+        &format!("http://{addr}"),
+        TestSink::default(),
+        routing,
+        snapshots,
+    ));
+    let session = "session-poll";
+    assert_eq!(
+        send(&app, session_chat_req(session)).await.status(),
+        StatusCode::OK
+    );
+    let now = chrono::Utc::now();
+    for (percent, expected) in [(98, "Bearer key-1"), (100, "Bearer key-2")] {
+        let sample = UsageSample(
+            now,
+            serde_json::json!({"usage": {"rolling": {
+                "percent": percent, "resetsAt": (now + chrono::Duration::hours(1)).to_rfc3339()
+            }}}),
+        );
+        UsageMonitor::poll_once(&sample, &sample, 95.0, &[Secret::new("key-1")], &p).await;
+        let before = control.requests.lock().unwrap().len();
+        assert_eq!(
+            send(&app, session_chat_req(session)).await.status(),
+            StatusCode::OK
+        );
+        let requests = control.requests.lock().unwrap();
+        assert_eq!(requests.len(), before + 1);
+        assert_eq!(requests.last().unwrap().headers["authorization"], expected);
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn another_sessions_usage_limit_does_not_migrate_an_idle_binding() {
+async fn another_sessions_usage_limit_migrates_an_idle_binding_on_next_request() {
     let dir = TempDir::new().unwrap();
     let control = Arc::new(MockControl::default());
     let addr = start_mock(control.clone()).await;
@@ -7061,14 +7102,13 @@ async fn another_sessions_usage_limit_does_not_migrate_an_idle_binding() {
         );
     }
 
-    // Session B remains bound to key-1. While key-1 is hard-cooled by A's
-    // usage limit, B must not migrate to key-2; it times out with 429.
+    // B skips the exhausted key without sending a probe.
     let before = control.requests.lock().unwrap().len();
     assert_eq!(
         send(&app, session_chat_req("session-b")).await.status(),
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::OK
     );
-    assert_eq!(control.requests.lock().unwrap().len(), before);
+    assert_eq!(control.requests.lock().unwrap().len(), before + 1);
     assert_eq!(
         routing
             .current_binding(b"session-b")
@@ -7076,10 +7116,10 @@ async fn another_sessions_usage_limit_does_not_migrate_an_idle_binding() {
             .unwrap()
             .unwrap()
             .fingerprint,
-        fingerprint("key-1")
+        fingerprint("key-2")
     );
 
-    // Once key-1's hard usage cooldown ends, idle B resumes its original key.
+    // B keeps its new binding after the old key recovers.
     tokio::time::advance(Duration::from_secs(31)).await;
     tokio::task::yield_now().await;
     assert_eq!(
@@ -7088,7 +7128,7 @@ async fn another_sessions_usage_limit_does_not_migrate_an_idle_binding() {
     );
     assert_eq!(
         control.requests.lock().unwrap().last().unwrap().headers["authorization"],
-        "Bearer key-1"
+        "Bearer key-2"
     );
 }
 

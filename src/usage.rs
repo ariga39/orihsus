@@ -514,10 +514,10 @@ impl UsageMonitor {
                     snapshots.update(snapshot);
                 }
             }
-            let Some(update) = evaluate(&body, now, soft_threshold_percent) else {
+            let Some((update, exhausted)) = evaluate(&body, now, soft_threshold_percent) else {
                 continue;
             };
-            pool.update_proactive(&fingerprint(key.as_str()), update);
+            pool.update_proactive(&fingerprint(key.as_str()), update, exhausted);
         }
     }
 }
@@ -530,7 +530,11 @@ impl Drop for UsageMonitor {
     }
 }
 
-fn evaluate(body: &[u8], now: DateTime<Utc>, threshold: f64) -> Option<QuotaUpdate> {
+fn evaluate(
+    body: &[u8],
+    now: DateTime<Utc>,
+    threshold: f64,
+) -> Option<(QuotaUpdate, Option<Duration>)> {
     let root: serde_json::Value = serde_json::from_slice(body).ok()?;
     let usage = root.get("usage").unwrap_or(&root);
     let top_limited = root.get("status").and_then(|v| v.as_str()) == Some("rate-limited");
@@ -546,6 +550,7 @@ fn evaluate(body: &[u8], now: DateTime<Utc>, threshold: f64) -> Option<QuotaUpda
     };
     let mut complete = valid_status(root.get("status"));
     let mut latest = None;
+    let mut exhausted_until = None;
     for name in ["rolling", "weekly", "monthly"] {
         let Some(window) = usage.get(name) else {
             complete = false;
@@ -565,14 +570,21 @@ fn evaluate(body: &[u8], now: DateTime<Utc>, threshold: f64) -> Option<QuotaUpda
         let valid_percent = percent.filter(|p| (0.0..=100.0).contains(p));
         complete &=
             valid_status(window.get("status")) && valid_percent.is_some() && reset.is_some();
+        if valid_percent == Some(100.0) && valid_status(window.get("status")) {
+            exhausted_until = exhausted_until.max(reset);
+        }
         if top_applies || limited || valid_percent.is_some_and(|p| p >= threshold) {
             latest = latest.max(reset);
         }
     }
     let cooldown = latest.and_then(|reset| (reset - now).to_std().ok());
-    if complete {
-        Some(QuotaUpdate::Replace(cooldown))
+    let update = if complete {
+        QuotaUpdate::Replace(cooldown)
     } else {
-        cooldown.map(QuotaUpdate::Extend)
-    }
+        QuotaUpdate::Extend(cooldown?)
+    };
+    Some((
+        update,
+        exhausted_until.and_then(|reset| (reset - now).to_std().ok()),
+    ))
 }

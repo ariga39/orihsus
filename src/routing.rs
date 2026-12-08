@@ -82,10 +82,9 @@ pub enum RouteDecision {
 
 #[derive(Debug)]
 pub enum RebindOutcome {
-    /// This report owned the current binding and its update or
-    /// generation-preserving tombstone committed.
+    /// This report committed a replacement binding.
     Rebound(Option<Binding>),
-    /// A concurrent report or first bind already changed the binding.
+    /// No replacement qualified, or another request already changed the binding.
     Current(Option<Binding>),
 }
 
@@ -260,9 +259,7 @@ impl SessionRouting {
 
     /// Rebind only when this request still owns the observed generation and
     /// key. A different current binding wins instead. If no alternate is
-    /// eligible, the row is retained with no key and its generation advanced,
-    /// so the next request (or a restart) can bind afresh without ever reusing
-    /// an older generation.
+    /// eligible, retain the current key and generation for the next request.
     #[allow(clippy::too_many_arguments)]
     pub async fn rebind_after_usage_limit(
         &self,
@@ -293,7 +290,7 @@ impl SessionRouting {
                 binding.fingerprint.as_deref() == Some(from_fingerprint.as_str())
                     && binding.generation == expected_generation
             });
-            if !owns {
+            if !owns || alternate.is_none() {
                 let current = current.and_then(|binding| binding.public());
                 transaction.commit()?;
                 return Ok(RebindOutcome::Current(current));

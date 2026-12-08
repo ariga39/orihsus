@@ -116,7 +116,7 @@ fn monthly_reset_order_known_before_unknown_then_pinned_order() {
 }
 
 #[tokio::test]
-async fn tombstones_never_reuse_binding_generations() {
+async fn no_alternate_preserves_binding_and_generation() {
     let dir = TempDir::new().unwrap();
     let routing = SessionRouting::open(
         dir.path().join("sessions.sqlite3"),
@@ -148,36 +148,57 @@ async fn tombstones_never_reuse_binding_generations() {
         )
         .await
         .unwrap();
-    assert!(matches!(outcome, RebindOutcome::Rebound(None)));
+    assert!(matches!(outcome, RebindOutcome::Current(Some(ref current)) if current == &first));
+    assert_eq!(
+        routing.current_binding(b"session-aba").await.unwrap(),
+        Some(first)
+    );
+}
 
-    // The tombstone keeps generation 2. Binding the same key again must use
-    // generation 3, not restart at 1.
-    let RouteDecision::Bound(second) = routing
-        .decide(b"session-aba", &candidates, model, &pool)
-        .await
-        .unwrap()
-    else {
-        panic!("expected binding after tombstone");
-    };
-    assert_eq!(second.fingerprint, first.fingerprint);
-    assert_eq!(second.generation, 3);
-
-    // A stale exact-exhaustion report from generation 1 must not overwrite
-    // the newer generation-3 binding.
+#[tokio::test]
+async fn stale_exhaustion_report_cannot_move_a_key_bound_again_later() {
+    let dir = TempDir::new().unwrap();
+    let routing = SessionRouting::open(
+        dir.path().join("sessions.sqlite3"),
+        UsageSnapshotStore::default(),
+    )
+    .unwrap();
+    let pool = pool_with_keys(&["key-1", "key-2"]);
+    let candidates = vec![fingerprint("key-1"), fingerprint("key-2")];
+    let id = b"session-aba";
+    let first = routing.bind_if_absent(id, &candidates[0]).await.unwrap();
+    let mut current = first.clone();
+    for expected in [&candidates[1], &candidates[0]] {
+        let result = routing
+            .rebind_after_usage_limit(
+                id,
+                &current.fingerprint,
+                current.generation,
+                &candidates,
+                "deepseek-chat",
+                &pool,
+                &[],
+            )
+            .await
+            .unwrap();
+        let RebindOutcome::Rebound(Some(next)) = result else {
+            panic!("expected replacement")
+        };
+        assert_eq!(&next.fingerprint, expected);
+        assert!(next.generation > current.generation);
+        current = next;
+    }
     let stale = routing
         .rebind_after_usage_limit(
-            b"session-aba",
+            id,
             &first.fingerprint,
             first.generation,
             &candidates,
-            model,
+            "deepseek-chat",
             &pool,
             &[],
         )
         .await
         .unwrap();
-    match stale {
-        RebindOutcome::Current(Some(current)) => assert_eq!(current, second),
-        other => panic!("stale report must observe the current binding, got {other:?}"),
-    }
+    assert!(matches!(stale, RebindOutcome::Current(Some(binding)) if binding == current));
 }

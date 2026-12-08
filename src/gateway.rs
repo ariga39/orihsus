@@ -423,6 +423,28 @@ impl SessionRequest {
         request
             .refresh(routing, candidates, model, &state.pool, attempts)
             .await?;
+        if let Some(binding) = &request.binding {
+            if state
+                .pool
+                .key_health(&binding.fingerprint, Some(model))
+                .is_some_and(|health| health.quota_exhausted)
+            {
+                routing
+                    .rebind_after_usage_limit(
+                        &request.id,
+                        &binding.fingerprint,
+                        binding.generation,
+                        candidates,
+                        model,
+                        &state.pool,
+                        &[],
+                    )
+                    .await?;
+                request
+                    .refresh(routing, candidates, model, &state.pool, attempts)
+                    .await?;
+            }
+        }
         Ok(request)
     }
 
