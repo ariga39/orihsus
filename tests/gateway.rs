@@ -6482,7 +6482,7 @@ async fn session_new_binding_skips_soft_limited_but_existing_binding_ignores_it(
         assert_eq!(requests[0].headers["x-opencode-session"], "session-soft");
     }
 
-    // The bound key is now soft-limited too (equivalent to poll=100). The
+    // The bound key is now soft-limited too. The
     // existing session must keep using it; the soft threshold only gates new
     // first bindings.
     p.report_proactive_cooldown(&fingerprint("key-2"), Duration::from_secs(3600));

@@ -92,11 +92,11 @@ Requests with a client-supplied `x-opencode-session` are durably bound to one up
 | Quota condition | New session | Already bound to this key (routing policy) |
 | --- | --- | --- |
 | A usage window reaches the configured soft threshold and still has quota, e.g. 98% used with a 95% threshold | Skip the key. | Keep using the key. |
-| A usage window is exhausted, as confirmed by a current upstream usage report of 100% or a classified `GoUsageLimitError` | Skip the key until quota resets. | Move to an eligible key on the next attempt with the same session ID. Keep the new binding after the old key recovers. If no replacement is available, retain the binding and return 429. |
+| A usage window is exhausted, as confirmed by a current upstream usage report of 100% with a valid future reset or a classified `GoUsageLimitError` | Skip the key until quota resets. | Move to an eligible key on the next attempt with the same session ID. Keep the new binding after the old key recovers. If no replacement is available, retain the binding and return 429. |
 
 An ordinary 429 triggers backoff. The bound session stays on its key.
 
-Confirmed exhaustion applies to every session bound to that key. Other sessions use this evidence on their next request.
+A complete usage poll can correct a previous poll’s reset time or report replenished quota. Exhaustion confirmed by an upstream request remains effective until its own deadline. Confirmed exhaustion applies to every session bound to that key. Other sessions use this evidence on their next request.
 
 Among eligible keys, new sessions prefer the earliest known valid future monthly reset. Equal dates and the all-unknown case keep fill-first order. Absent, invalid, or past resets count as unknown. Snapshot age alone does not disqualify a reset. Existing bindings respect hard failure, breaker, and model-liveness cooldowns. Requests without a session header keep legacy fill-first routing and retries. The gateway rejects duplicate, empty, or `Connection`-nominated session headers before contacting upstream. `/readyz` remains ready when keys are only soft-limited because bound sessions can still use them. Hard unavailability still returns 429.
 

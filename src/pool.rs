@@ -199,7 +199,8 @@ struct KeyEntry {
     fingerprint: String,
     status_id: String,
     proactive_until: Option<tokio::time::Instant>,
-    exhausted_until: Option<tokio::time::Instant>,
+    polled_exhaustion: Option<tokio::time::Instant>,
+    upstream_exhaustion: Option<tokio::time::Instant>,
     cooling_until: Option<tokio::time::Instant>,
     cooling_reason: Option<CoolingReason>,
     /// Selection id that applied the current `cooling_until`, if any. A success
@@ -237,8 +238,12 @@ impl KeyEntry {
         self.proactive_until.max(self.hard_deadline())
     }
 
+    fn exhausted_until(&self) -> Option<tokio::time::Instant> {
+        self.polled_exhaustion.max(self.upstream_exhaustion)
+    }
+
     fn hard_deadline(&self) -> Option<tokio::time::Instant> {
-        self.exhausted_until.max(self.cooling_until)
+        self.exhausted_until().max(self.cooling_until)
     }
 
     fn is_available(&self, now: tokio::time::Instant) -> bool {
@@ -252,7 +257,7 @@ impl KeyEntry {
     }
 
     fn reason(&self) -> Option<CoolingReason> {
-        if self.exhausted_until.is_some() && self.exhausted_until == self.deadline() {
+        if self.exhausted_until().is_some() && self.exhausted_until() == self.deadline() {
             Some(CoolingReason::UsageLimit)
         } else if self.proactive_until > self.cooling_until {
             Some(CoolingReason::ProactiveUsage)
@@ -350,7 +355,8 @@ impl KeyPool {
                 fingerprint: fingerprint(key.as_str()),
                 status_id: key_suffix(key.as_str()),
                 key,
-                exhausted_until: None,
+                polled_exhaustion: None,
+                upstream_exhaustion: None,
                 proactive_until: None,
                 cooling_until: None,
                 cooling_reason: None,
@@ -396,7 +402,8 @@ impl KeyPool {
                             fingerprint,
                             status_id: key_suffix(key.as_str()),
                             key,
-                            exhausted_until: prev.and_then(|e| e.exhausted_until),
+                            polled_exhaustion: prev.and_then(|e| e.polled_exhaustion),
+                            upstream_exhaustion: prev.and_then(|e| e.upstream_exhaustion),
                             proactive_until: prev.and_then(|e| e.proactive_until),
                             cooling_until: prev.and_then(|e| e.cooling_until),
                             cooling_reason: prev.and_then(|e| e.cooling_reason),
@@ -657,7 +664,7 @@ impl KeyPool {
         let hard_recovery = combine(hard);
         let soft_recovery = combine(soft);
         Some(KeyHealth {
-            quota_exhausted: entry.exhausted_until.is_some_and(|until| until > now),
+            quota_exhausted: entry.exhausted_until().is_some_and(|until| until > now),
             hard_available: hard_recovery.is_none(),
             soft_available: soft_recovery.is_none(),
             hard_recovery,
@@ -775,11 +782,11 @@ impl KeyPool {
         exhausted: Option<Duration>,
     ) {
         self.update_key_deadline(fingerprint, move |entry, now| {
-            if let Some(duration) = exhausted {
-                entry.exhausted_until = entry
-                    .exhausted_until
-                    .max(Some(deadline_after(now, duration)));
-            }
+            let polled = exhausted.map(|duration| deadline_after(now, duration));
+            entry.polled_exhaustion = match update {
+                QuotaUpdate::Replace(_) => polled,
+                QuotaUpdate::Extend(_) => entry.polled_exhaustion.max(polled),
+            };
             entry.proactive_until = match update {
                 QuotaUpdate::Replace(cooldown) => cooldown.map(|d| deadline_after(now, d)),
                 QuotaUpdate::Extend(duration) => entry
@@ -805,7 +812,7 @@ impl KeyPool {
         match failure {
             Failure::UsageLimit { cooldown, .. } => {
                 let new_deadline = deadline_after(now, cooldown);
-                entry.exhausted_until = entry.exhausted_until.max(Some(new_deadline));
+                entry.upstream_exhaustion = entry.upstream_exhaustion.max(Some(new_deadline));
                 if !entry.cooling_until.is_some_and(|d| d > new_deadline) {
                     entry.cooling_until = Some(new_deadline);
                     entry.cooling_reason = Some(CoolingReason::UsageLimit);
