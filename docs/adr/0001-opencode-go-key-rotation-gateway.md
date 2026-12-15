@@ -33,7 +33,9 @@ When every candidate is unavailable, wait only within the configured pool deadli
 
 ### Capacity control
 
-Use semaphores for active requests, queued waiters, accepted connections, total buffered request-body bytes, and SSE streams. Cap SSE at one quarter of active-request capacity (at least one). Reject overflow immediately and place deadlines around every externally controlled wait. Use bounded channels for response pumping and audit work.
+Use semaphores for active requests, queued waiters, accepted connections, request-body bytes, and SSE streams. Cap SSE at one quarter of active-request capacity (at least one). Bound every externally controlled wait with a deadline. Use bounded channels for response pumping and audit work.
+
+Fixed-length uploads reserve their exact length before reading. Waiting for capacity and reading the body share one deadline. Unknown-length uploads reserve each chunk before buffering it. If a chunk cannot fit, return 503 with `Retry-After` so partial uploads cannot block each other. Exceeding the per-request size limit returns 413. Hold reservations through upstream attempts and release them before streaming the response.
 
 ### Streaming boundary
 
@@ -67,7 +69,7 @@ Ship a hardened systemd unit for a dedicated user. Graceful shutdown stops accep
 
 ## Consequences
 
-The design is operationally simple, memory-bounded, and resilient to individual key failures. It also makes several trade-offs: key health is in-memory, audit delivery is best effort under writer failure, a committed stream cannot be retried, and conservative body reservation can limit small-body concurrency.
+Key health lives in memory, audit delivery is best effort under writer failure, and a committed stream cannot be retried. Small requests can share the body budget even when the per-request limit equals the global budget. Under contention, clients may need to retry an unknown-length upload after sending part of its body.
 
 ## Rejected alternatives
 

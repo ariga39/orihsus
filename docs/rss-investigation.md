@@ -36,7 +36,7 @@ The same workload with jemalloc showed materially lower idle RSS after the burst
 
 ### Request bodies
 
-`gateway.rs` acquires a global body-budget permit before collecting bytes. Ownership extends through construction of the upstream request and is dropped after the body is handed off. Every rejection, timeout, and cancellation path releases the permit.
+During these experiments, `gateway.rs` reserved the full per-request limit before reading each body. [PR #10](https://github.com/ariga39/orihsus/pull/10) changed the charge to the exact length for fixed-length uploads and the accumulated chunk sizes for unknown-length uploads. The gateway holds these bytes through upstream attempts and releases them before streaming the response. Rejection, timeout, and cancellation also release the reservation.
 
 ### Response pumping
 
@@ -56,9 +56,8 @@ No audited path intentionally retains complete request or response bodies after 
 
 - Alert on a sustained upward slope across repeated identical load/idle cycles, not on a single RSS high-water jump.
 - Correlate RSS with allocator active/resident bytes, request/task counts, descriptors, mock-upstream active requests, and permit availability.
-- Keep request-body and global body-budget limits proportional; raising only `max_body_bytes` reduces effective concurrent buffering.
+- Size `max_inflight_body_bytes` for the combined payloads expected in flight. Raising `max_body_bytes` alone leaves the charge for an unchanged payload intact. Allow separate memory headroom for allocator overhead and network buffers.
 - Validate allocator or decay changes against tail latency before deployment.
-- For future very large context windows, consider incremental body-budget accounting rather than one full-limit reservation per request.
 
 ## Confidence limits
 
