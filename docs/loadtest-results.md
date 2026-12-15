@@ -102,7 +102,9 @@ Gateway RSS changed from approximately 37,876 KiB before slowloris cleanup to 38
 
 ## Large payloads
 
-The large-payload configuration used `max_body_bytes=10MiB` and `max_inflight_body_bytes=256MiB`. Because each request reserves the full maximum, the correct body-buffer concurrency is `floor(256/10) = 25` for both 5 MiB and 9.5 MiB bodies.
+These runs predate [PR #10](https://github.com/ariga39/orihsus/pull/10). The gateway reserved the full 10 MiB per-request limit for every upload. The 256 MiB budget therefore admitted `floor(256 / 10) = 25` bodies at a time for both the 5 MiB and 9.5 MiB workloads.
+
+With current accounting, the same budget can hold 51 fixed-length 5 MiB bodies, 26 at 9.5 MiB, or 25 at 10 MiB. These are calculated capacities for the [current load-test plan](loadtest-plan.md), assuming no other requests hold budget. The measurements below use the original accounting.
 
 ### 5 MiB bodies
 
@@ -138,7 +140,9 @@ Both normal and 128 KiB/s client reads completed 30/30 responses, parsed 990/990
 
 Application permits and connections were released, but gateway RSS remained approximately 392 MiB after 20 seconds idle versus an earlier approximately 38 MiB baseline. The evidence at that point could not distinguish allocator retention from unreachable live objects. Follow-up allocator experiments documented in `docs/rss-investigation.md` showed system-allocator retention and materially better jemalloc reclamation.
 
-## Payload sizing guidance
+## Historical payload sizing guidance
+
+The original estimates below allowed 25 simultaneous uploads at the full per-request limit. For current deployments, use the [body budget guidance](DEPLOYMENT.md) and size for the expected mix of payloads.
 
 | Target | Estimated request body | Suggested `max_body_bytes` | Suggested global budget for at least 25 bodies |
 | --- | ---: | ---: | ---: |
@@ -146,7 +150,7 @@ Application permits and connections were released, but gateway RSS remained appr
 | Future 2M context | about 9–10 MiB | at least 16 MiB | at least 400 MiB; 512 MiB preferred when available |
 | Future 10M context | about 45–50 MiB | at least 64 MiB | at least 1.6 GiB |
 
-These values include rough serialization headroom and must be validated against real payload distributions. Reserving 64 MiB for every one of 200 active requests would imply a 12.5 GiB worst case, so admission count and body-memory concurrency should not be conflated.
+These estimates included rough serialization headroom. For example, 200 simultaneous 64 MiB bodies would require 12.5 GiB of payload capacity even if the admission limit allowed all 200 requests.
 
 ## Protocol finding
 
@@ -170,4 +174,4 @@ cargo build -p loadgen --release
 1. Repeat the stopped-reader run with one connection per slow client.
 2. Add server-close timing detection to slowloris output.
 3. Run the full repeated baseline, mixed endurance workload, and controlled slow-disk injection on isolated hosts.
-4. Preserve the HTTP/2 large-body flow-control case as a regression test and evaluate incremental body-budget accounting.
+4. Repeat the HTTP/2 large-body flow-control case through nginx with current byte accounting.

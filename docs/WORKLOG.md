@@ -27,7 +27,7 @@ This log summarizes implementation work and verification. It intentionally recor
 ### Admission and body budget
 
 - Added separate active and queue semaphores with FIFO waiting, immediate queue-full rejection, and a finite queue deadline.
-- Added a global body-memory semaphore. A request reserves `max_body_bytes` before buffering and holds it until the upstream request owns the body.
+- Added a global body-memory semaphore. The initial implementation reserved `max_body_bytes` per request. [PR #10](https://github.com/ariga39/orihsus/pull/10) later switched to exact lengths for fixed-length bodies and incremental reservations for unknown-length bodies.
 - Verified cancellation and timeout paths release all permits.
 
 ### Gateway
