@@ -17,7 +17,7 @@ With the example configuration:
 - an execution permit remains held until the downstream body completes or is cancelled.
 - at most 50 SSE responses stream concurrently (one quarter of 200 execution permits); excess SSE responses receive `503` and `Retry-After: 1`.
 
-The body budget is separate. Each request reserves the full `max_body_bytes`, not its content length. With 256 MiB global capacity and a 10 MiB per-request maximum, only 25 requests can buffer bodies simultaneously.
+The body budget is separate. Fixed-length requests reserve their exact size. Unknown-length requests consume budget as chunks arrive.
 
 ## Test topology
 
@@ -95,7 +95,7 @@ Test TLS and HTTP/2 slowloris behavior at nginx. Separately fill the orihsus loo
 
 ### 7. Large payloads
 
-Use 5 MiB, 9.5 MiB, and exact-limit 10 MiB bodies over independent HTTP/1 connections. Verify the expected 25-request body gate. Stream 64 KiB SSE events to approximately 2 MiB per response with normal and throttled readers. Track complete bytes/events and memory recovery.
+Use 5 MiB, 9.5 MiB, and exact-limit 10 MiB bodies over independent HTTP/1 connections. With a 256 MiB budget and upstream headers held, verify that 51, 26, and 25 fixed-length bodies fit respectively. Stream 64 KiB SSE events to approximately 2 MiB per response with normal and throttled readers. Track complete bytes/events and memory recovery.
 
 ### 8. Endurance and recovery
 

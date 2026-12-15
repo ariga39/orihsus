@@ -46,7 +46,7 @@ Durations are integer seconds and use a `_seconds` suffix; byte capacities are i
 | `limits.max_queue` | integer | no | `500` | Maximum requests waiting for admission; zero disables waiting. |
 | `limits.queue_wait_timeout_seconds` | integer | no | `30` | Maximum time an admitted-to-queue request may wait; must be positive. |
 | `limits.max_body_bytes` | integer | no | `10485760` | Maximum bytes in one request body. |
-| `limits.max_inflight_body_bytes` | integer | no | `268435456` | Global resident request-body budget; at least `max_body_bytes`. |
+| `limits.max_inflight_body_bytes` | integer | no | `268435456` | Shared request-body byte budget. Must be at least `max_body_bytes`. Fixed-length bodies reserve their exact size. Other bodies reserve bytes as chunks arrive. |
 | `key_failure_handling.backoff_initial_seconds` | integer | no | `5` | Initial cooldown after an ordinary key failure. |
 | `key_failure_handling.backoff_max_seconds` | integer | no | `60` | Maximum exponential-backoff cooldown; at least the initial value and at most `7776000` (90 days). |
 | `key_failure_handling.breaker_threshold` | integer | no | `5` | Consecutive failures that open a key's circuit breaker. |
