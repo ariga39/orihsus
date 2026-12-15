@@ -317,54 +317,62 @@ impl RuntimeStore {
     }
 }
 
-/// Global budget on bytes of request bodies buffered in flight at once.
-///
-/// A `tokio` semaphore is sized in byte-units with capacity
-/// `max_inflight_body_bytes`; every request reserves `permits_per_request`
-/// (`limits.max_body_bytes`) before it reads its body and holds the bytes for
-/// as long as the request still carries the complete body — through every
-/// upstream attempt — releasing only once the request body has been handed to
-/// the upstream. So 200 concurrent 10MiB bodies can no longer hold ~2GiB of
-/// body memory — only `max_inflight_body_bytes` (default 256MiB) at most, and a
-/// request is never counted while merely streaming the downstream response.
-/// Config validation guarantees `permits_per_request <= capacity` and that both
-/// fit `u32` (`acquire_many`'s permit unit).
+/// Shared byte budget held through upstream retries and released before streaming.
 #[derive(Clone)]
 pub struct BodyBudget {
     sem: Arc<tokio::sync::Semaphore>,
-    permits_per_request: u32,
     capacity: usize,
 }
 
 impl BodyBudget {
-    /// Build a budget of `capacity` bytes where each request reserves
-    /// `permits_per_request` bytes. Both must be non-zero and
-    /// `permits_per_request <= capacity` (enforced by config validation).
-    pub fn new(capacity: usize, permits_per_request: u32) -> BodyBudget {
-        assert!(capacity > 0, "body budget capacity must be > 0");
-        assert!(
-            permits_per_request as usize <= capacity,
-            "permits_per_request must not exceed the body budget capacity"
-        );
-        BodyBudget {
+    pub fn new(capacity: usize) -> Self {
+        assert!((1..=u32::MAX as usize).contains(&capacity));
+        Self {
             sem: Arc::new(tokio::sync::Semaphore::new(capacity)),
-            permits_per_request,
             capacity,
         }
     }
 
-    /// Reserve this request's body bytes, waiting while the global budget is
-    /// exhausted. The returned RAII permit releases the bytes when dropped.
-    /// The caller wraps this wait in the same deadline as the body read, so
-    /// waiting for the budget and reading the body share one absolute deadline.
-    pub async fn acquire(&self) -> BodyPermit {
-        let permit = self
+    async fn read(
+        &self,
+        body: Body,
+        limit: usize,
+    ) -> Result<(Bytes, tokio::sync::OwnedSemaphorePermit), BodyReadError> {
+        use axum::body::HttpBody;
+
+        // Hyper knows the exact length for fixed-length HTTP bodies.
+        let size = body.size_hint().exact().unwrap_or(0);
+        if size > limit as u64 {
+            return Err(BodyReadError::TooLarge);
+        }
+        let mut permit = self
             .sem
             .clone()
-            .acquire_many_owned(self.permits_per_request)
+            .acquire_many_owned(size as u32)
             .await
             .expect("body budget semaphore is never closed");
-        BodyPermit { _permit: permit }
+        let mut stream = body.into_data_stream();
+        let mut bytes = Vec::with_capacity(size as usize);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| BodyReadError::Invalid)?;
+            if chunk.len() > limit - bytes.len() {
+                return Err(BodyReadError::TooLarge);
+            }
+            let total = bytes.len() + chunk.len();
+            if total > permit.num_permits() {
+                // Never wait with a partial upload. Other uploads may need
+                // these same bytes to finish and release their reservations.
+                let extra = total - permit.num_permits();
+                let more = self
+                    .sem
+                    .clone()
+                    .try_acquire_many_owned(extra as u32)
+                    .map_err(|_| BodyReadError::BudgetExhausted)?;
+                permit.merge(more);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((bytes.into(), permit))
     }
 
     /// Total budget capacity in bytes.
@@ -378,15 +386,6 @@ impl BodyBudget {
     }
 }
 
-/// RAII byte reservation on a [`BodyBudget`]. Dropping it releases the bytes.
-#[must_use]
-pub struct BodyPermit {
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-/// Request-local durable-session state. It owns the binding version watcher,
-/// performs the bind/rebind/wait sequence, and hides that machinery from the
-/// shared proxy loop.
 struct SessionRequest {
     id: Vec<u8>,
     binding: Option<Binding>,
@@ -1009,22 +1008,7 @@ async fn status(State(state): State<Arc<GatewayState>>, req: Request<Body>) -> R
 enum BodyReadError {
     TooLarge,
     Invalid,
-}
-
-async fn read_limited(body: Body, limit: usize) -> Result<Bytes, BodyReadError> {
-    let limited = http_body_util::Limited::new(body, limit);
-    match http_body_util::BodyExt::collect(limited).await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(e) => {
-            if e.downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some()
-            {
-                Err(BodyReadError::TooLarge)
-            } else {
-                Err(BodyReadError::Invalid)
-            }
-        }
-    }
+    BudgetExhausted,
 }
 
 /// Real client-supplied session identity used for durable affinity. The full
@@ -1467,20 +1451,11 @@ async fn proxy_request(state: Arc<GatewayState>, req: Request<Body>, api: Upstre
             );
         }
     };
-    // Reserve this request's body bytes and stream the body under ONE body_read
-    // deadline: waiting for the global budget and reading the body share a
-    // single absolute deadline, so a budget wait can never double the wait. The
-    // RAII byte permit is returned together with the buffered body and held in
-    // this handler for as long as the request still needs `body_bytes` — i.e.
-    // through every upstream attempt — so the budget bounds all requests that
-    // hold a complete body, not just the read phase. It is dropped the moment
-    // `handle_upstream` yields a terminal outcome (the request body has been
-    // handed to the upstream) and never follows the downstream response.
-    let (body_bytes, body_permit) = match tokio::time::timeout(state.timeouts.body_read, async {
-        let budget = state.body_budget.acquire().await;
-        let bytes = read_limited(body, rt.max_body_bytes).await?;
-        Ok::<(Bytes, BodyPermit), BodyReadError>((bytes, budget))
-    })
+    // Budget waits and upload share one deadline. Keep the permit through retries.
+    let (body_bytes, body_permit) = match tokio::time::timeout(
+        state.timeouts.body_read,
+        state.body_budget.read(body, rt.max_body_bytes),
+    )
     .await
     {
         Ok(Ok(ok)) => ok,
@@ -1514,9 +1489,7 @@ async fn proxy_request(state: Arc<GatewayState>, req: Request<Body>, api: Upstre
                 None,
             );
         }
-        Err(_) => {
-            // Stalled client upload: bound the read, release the permit (dropped
-            // on return) and tell the client to retry later.
+        Ok(Err(BodyReadError::BudgetExhausted)) | Err(_) => {
             record_audit_rejected_with_context(
                 &state,
                 &request_id,
@@ -1853,8 +1826,8 @@ async fn proxy_request(state: Arc<GatewayState>, req: Request<Body>, api: Upstre
     // body is no longer needed: release the byte budget before constructing or
     // streaming the response. The permit never follows a downstream SSE — only
     // requests still holding a complete body_bytes count against the budget.
-    drop(body_permit);
     drop(body_bytes);
+    drop(body_permit);
 
     match final_outcome {
         FinalOutcome::Unavailable(retry_after) => {

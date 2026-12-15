@@ -528,12 +528,6 @@ fn pool(keys: &[&str]) -> Arc<KeyPool> {
     pool_with_timeout(keys, Duration::from_secs(2))
 }
 
-/// A roomy body budget that never throttles the sequential tiny-body tests here:
-/// 256MiB total, each request reserving `max_body_bytes`.
-fn budget_for(max_body_bytes: usize) -> BodyBudget {
-    BodyBudget::new(256 * 1024 * 1024, max_body_bytes as u32)
-}
-
 fn pool_with_timeout(keys: &[&str], wait_timeout: Duration) -> Arc<KeyPool> {
     Arc::new(
         KeyPool::with_jitter(
@@ -617,7 +611,7 @@ fn state_with(
         vec!["deepseek-chat".to_string()],
         Arc::new(sink),
         1 << 20,
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     )
 }
@@ -647,7 +641,7 @@ fn state_with_session_routing(
         vec!["deepseek-chat".to_string()],
         Arc::new(sink),
         1 << 20,
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     )
     .with_session_routing(routing)
@@ -704,7 +698,7 @@ fn state_limited(
         vec!["deepseek-chat".to_string()],
         Arc::new(sink),
         max_body_bytes,
-        budget_for(max_body_bytes),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     )
 }
@@ -729,7 +723,7 @@ fn state_with_timeouts(
         vec!["deepseek-chat".to_string()],
         Arc::new(sink),
         1 << 20,
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         timeouts,
     )
 }
@@ -916,7 +910,7 @@ async fn status_is_authenticated_and_reports_named_key_health_usage_and_metadata
         p,
         queue(2, 2, Duration::from_secs(30)),
         Arc::new(TestSink::default()),
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     )
     .with_usage_snapshots(snapshots);
@@ -1654,7 +1648,7 @@ async fn multiple_gateway_keys_authenticate_and_audit_distinct_identities() {
         upstream_pool,
         admission,
         Arc::new(sink.clone()),
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     );
     let app = build_router(state);
@@ -1854,7 +1848,7 @@ async fn body_read_rejections_are_audited_exactly_once_with_correct_status() {
         vec!["deepseek-chat".to_string()],
         Arc::new(sink.clone()),
         16,
-        budget_for(16),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts {
             body_read: Duration::from_secs(10),
             ..IoTimeouts::default()
@@ -2385,149 +2379,43 @@ async fn huge_usage_limit_resets_message_returns_bounded_retry_after_without_pan
 }
 
 #[tokio::test]
-async fn body_budget_prevents_second_body_buffering_until_first_releases() {
-    use futures_util::TryStreamExt;
-    use std::convert::Infallible;
-
-    // Budget = exactly one body: capacity equals the per-request reservation.
-    // Both A and B pass admission (max_concurrency generous); the single-body
-    // budget alone creates the contention.
-    let budget = BodyBudget::new(1 << 20, 1 << 20);
-    let p = pool(&["a"]);
-    let q = queue(4, 4, Duration::from_secs(30));
-    let sink = TestSink::default();
-    let (addr, control) = start_gated_header_mock(
-        br#"data: {"id":"a","choices":[]}
-
-"#
-        .to_vec(),
-    )
-    .await;
+async fn body_budget_allows_small_requests_while_upstream_headers_are_pending() {
+    use axum::body::HttpBody;
+    let req = chat_req();
+    let size = req.body().size_hint().exact().unwrap() as usize;
+    let budget = BodyBudget::new(1024);
+    let (addr, control) = start_gated_header_mock(b"data: {}\n\n".to_vec()).await;
     let app = build_router(state_with_budget(
-        &p,
-        &q,
+        &pool(&["a"]),
+        &queue(4, 4, Duration::from_secs(30)),
         &format!("http://{addr}"),
-        sink,
-        budget,
-        1 << 20,
+        TestSink::default(),
+        budget.clone(),
+        1024,
         IoTimeouts::default(),
     ));
-
-    // A: a gated body that signals `started` once the gateway is mid-read
-    // (i.e. holding the budget) and then waits for `release` before EOF.
-    let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let release = Arc::new(tokio::sync::Notify::new());
-    let body_a = {
-        let release = release.clone();
-        Body::from_stream(futures_util::stream::unfold(true, move |first| {
-            let started_tx = started_tx.clone();
-            let release = release.clone();
-            async move {
-                if first {
-                    let _ = started_tx.try_send(());
-                    release.notified().await;
-                    Some((
-                        Ok::<Bytes, Infallible>(Bytes::from_static(
-                            br#"{"model":"deepseek-chat"}"#,
-                        )),
-                        false,
-                    ))
-                } else {
-                    None
-                }
-            }
-        }))
-    };
-    let req_a = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("authorization", "Bearer gway-token")
-        .header("content-type", "application/json")
-        .body(body_a)
-        .unwrap();
     let app_a = app.clone();
-    let handle_a = tokio::spawn(async move { send(&app_a, req_a).await });
-    started_rx
-        .recv()
-        .await
-        .expect("request A must reach the body read and hold the budget");
-
-    // B: an immediate body that counts every chunk the gateway pulls. While A
-    // holds the whole budget, B must not buffer a single byte.
-    let bcount = Arc::new(AtomicUsize::new(0));
-    let count = bcount.clone();
-    let payload_b = Bytes::from_static(br#"{"model":"deepseek-chat","messages":[]}"#);
-    let expected_b = payload_b.len();
-    let stream_b =
-        futures_util::stream::iter([Ok::<Bytes, Infallible>(payload_b)]).inspect_ok(move |chunk| {
-            count.fetch_add(chunk.len(), Ordering::SeqCst);
-        });
-    let req_b = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("authorization", "Bearer gway-token")
-        .header("content-type", "application/json")
-        .body(Body::from_stream(stream_b))
-        .unwrap();
-    let app_b = app.clone();
-    let handle_b = tokio::spawn(async move { send(&app_b, req_b).await });
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        bcount.load(Ordering::SeqCst),
-        0,
-        "the second body must not start accumulating memory while the first is being read"
-    );
-
-    // A's body completes but A still holds the complete `body_bytes`: it is
-    // now parked on the gated upstream headers. B must STILL not read — the
-    // budget covers the upstream-wait phase, not just the read phase.
-    release.notify_one();
+    let first = tokio::spawn(async move { send(&app_a, req).await });
     tokio::time::timeout(Duration::from_secs(5), control.request_received.notified())
         .await
-        .expect("the mock must receive A's full request");
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        bcount.load(Ordering::SeqCst),
-        0,
-        "B must stay blocked while A holds the budget waiting for upstream headers"
-    );
-
-    // A's upstream returns headers (and its response stream stays open); only
-    // now is the budget released and B allowed to read.
+        .unwrap();
+    assert_eq!(budget.available(), 1024 - size);
+    let response = tokio::time::timeout(Duration::from_secs(5), send(&app, chat_req()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(budget.available(), 1024 - size);
     control.release.notify_one();
-    let resp_a = handle_a.await.unwrap();
-    assert_eq!(
-        resp_a.status(),
-        StatusCode::OK,
-        "A completes once its upstream headers return"
-    );
-    let resp_b = handle_b.await.unwrap();
-    assert_eq!(
-        resp_b.status(),
-        StatusCode::OK,
-        "B proceeds once the budget is freed"
-    );
-    assert_eq!(
-        bcount.load(Ordering::SeqCst),
-        expected_b,
-        "B's body is fully buffered after the budget freed"
-    );
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(budget.available(), 1024);
 }
 
 #[tokio::test]
 async fn body_budget_covers_the_upstream_wait_but_not_the_response_stream() {
-    use futures_util::TryStreamExt;
-    use std::convert::Infallible;
-
-    // A reads its whole body, then the upstream deliberately withholds response
-    // headers. A still holds the complete `body_bytes` in memory, so with a
-    // single-body budget B must not read a single byte while A waits. Only once
-    // A's upstream returns headers — even while A's response stream is still
-    // open — is the budget released and B allowed to read: the hard cap covers
-    // the upstream-wait phase, not the downstream response phase.
-    let budget = BodyBudget::new(1 << 20, 1 << 20);
+    use axum::body::HttpBody;
+    let req_a = chat_req();
+    let size = req_a.body().size_hint().exact().unwrap() as usize;
+    let budget = BodyBudget::new(size);
     let p = pool(&["a"]);
     // Generous admission so A and B both pass; only the single-body budget
     // creates the contention.
@@ -2546,20 +2434,10 @@ async fn body_budget_covers_the_upstream_wait_but_not_the_response_stream() {
         &format!("http://{addr}"),
         sink,
         budget,
-        1 << 20,
+        size,
         IoTimeouts::default(),
     ));
 
-    // A: a small, complete body that is fully read immediately.
-    let req_a = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("authorization", "Bearer gway-token")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            br#"{"model":"deepseek-chat","messages":[{"role":"user","content":"a"}]}"#.to_vec(),
-        ))
-        .unwrap();
     let app_a = app.clone();
     let handle_a = tokio::spawn(async move { send(&app_a, req_a).await });
 
@@ -2568,35 +2446,8 @@ async fn body_budget_covers_the_upstream_wait_but_not_the_response_stream() {
     tokio::time::timeout(Duration::from_secs(5), control.request_received.notified())
         .await
         .expect("the mock must receive A's full request");
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-
-    // B: an immediate body counting every chunk the gateway pulls. While A is
-    // waiting for upstream headers, B must not buffer a single byte.
-    let bcount = Arc::new(AtomicUsize::new(0));
-    let count = bcount.clone();
-    let payload_b = Bytes::from_static(br#"{"model":"deepseek-chat","messages":[]}"#);
-    let expected_b = payload_b.len();
-    let stream_b =
-        futures_util::stream::iter([Ok::<Bytes, Infallible>(payload_b)]).inspect_ok(move |chunk| {
-            count.fetch_add(chunk.len(), Ordering::SeqCst);
-        });
-    let req_b = Request::builder()
-        .method("POST")
-        .uri("/v1/chat/completions")
-        .header("authorization", "Bearer gway-token")
-        .header("content-type", "application/json")
-        .body(Body::from_stream(stream_b))
-        .unwrap();
-    let app_b = app.clone();
-    let handle_b = tokio::spawn(async move { send(&app_b, req_b).await });
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        bcount.load(Ordering::SeqCst),
-        0,
-        "B must not buffer while A holds the budget through the upstream header wait"
-    );
+    let mut second = std::pin::pin!(send(&app, chat_req()));
+    assert!(futures_util::poll!(&mut second).is_pending());
 
     // A's upstream now returns headers + one SSE chunk, then stalls: A's
     // response stream is live. The budget must be released as soon as the
@@ -2609,22 +2460,51 @@ async fn body_budget_covers_the_upstream_wait_but_not_the_response_stream() {
         .await
         .expect("A streams its first event");
 
-    let resp_b = handle_b.await.unwrap();
-    assert_eq!(
-        resp_b.status(),
-        StatusCode::OK,
-        "B proceeds once the budget frees after A's headers"
-    );
-    assert_eq!(
-        bcount.load(Ordering::SeqCst),
-        expected_b,
-        "B's body is fully buffered while A's response stream is still open"
-    );
+    assert_eq!(second.await.status(), StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn body_budget_rejects_contended_chunk_growth_without_waiting() {
+    use std::convert::Infallible;
+    let budget = BodyBudget::new(16);
+    let app = build_router(state_with_budget(
+        &pool(&["a"]),
+        &queue(2, 2, Duration::from_secs(30)),
+        "http://127.0.0.1:1",
+        TestSink::default(),
+        budget.clone(),
+        16,
+        IoTimeouts::default(),
+    ));
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(Ok::<_, Infallible>(Bytes::from_static(b"12345678")))
+        .unwrap();
+    let first =
+        chat_req().map(|_| Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)));
+    let mut pending = std::pin::pin!(send(&app, first));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert_eq!(budget.available(), 8);
+
+    let second = chat_req().map(|_| {
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, Infallible>(Bytes::from_static(b"12345678")),
+            Ok(Bytes::from_static(b"9")),
+        ]))
+    });
+    let response = tokio::time::timeout(Duration::from_secs(1), send(&app, second))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key("retry-after"));
+    assert_eq!(budget.available(), 8);
+    drop(tx);
+    assert_eq!(pending.await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(budget.available(), 16);
 }
 
 #[tokio::test(start_paused = true)]
 async fn body_budget_is_released_on_too_large_body() {
-    let budget = BodyBudget::new(1 << 20, 16);
+    let budget = BodyBudget::new(1 << 20);
     let p = pool(&["a"]);
     let q = queue(2, 2, Duration::from_secs(30));
     let sink = TestSink::default();
@@ -2644,7 +2524,10 @@ async fn body_budget_is_released_on_too_large_body() {
             .method("POST")
             .uri("/v1/chat/completions")
             .header("authorization", "Bearer gway-token")
-            .body(Body::from(vec![b'x'; 100]))
+            .body(Body::from_stream(futures_util::stream::iter([
+                Ok::<_, std::convert::Infallible>(Bytes::from_static(b"1234567890")),
+                Ok(Bytes::from_static(b"1234567")),
+            ])))
             .unwrap(),
     )
     .await;
@@ -2660,7 +2543,7 @@ async fn body_budget_is_released_on_too_large_body() {
 async fn body_budget_is_released_on_body_read_timeout() {
     use std::convert::Infallible;
 
-    let budget = BodyBudget::new(1 << 20, 16);
+    let budget = BodyBudget::new(1 << 20);
     let p = pool(&["a"]);
     let q = queue(2, 2, Duration::from_secs(30));
     let sink = TestSink::default();
@@ -2678,7 +2561,12 @@ async fn body_budget_is_released_on_body_read_timeout() {
         timeouts,
     ));
 
-    let stall = futures_util::stream::pending::<Result<Bytes, Infallible>>();
+    use futures_util::StreamExt;
+    let stall = futures_util::stream::iter([
+        Ok::<_, Infallible>(Bytes::from_static(b"abc")),
+        Ok(Bytes::from_static(b"de")),
+    ])
+    .chain(futures_util::stream::pending());
     let req = Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -2690,13 +2578,13 @@ async fn body_budget_is_released_on_body_read_timeout() {
     let handle = tokio::spawn(async move { send(&app2, req).await });
     for _ in 0..200 {
         tokio::task::yield_now().await;
-        if budget.available() == (1 << 20) - 16 {
+        if budget.available() == budget.capacity() - 5 {
             break;
         }
     }
     assert_eq!(
         budget.available(),
-        (1 << 20) - 16,
+        budget.capacity() - 5,
         "the stalled body must hold its byte reservation while reading"
     );
     tokio::time::advance(Duration::from_secs(5)).await;
@@ -2718,7 +2606,7 @@ async fn body_budget_is_released_on_body_read_timeout() {
 async fn body_budget_is_released_when_request_cancelled_mid_body() {
     use std::convert::Infallible;
 
-    let budget = BodyBudget::new(1 << 20, 16);
+    let budget = BodyBudget::new(1 << 20);
     let p = pool(&["a"]);
     let q = queue(2, 2, Duration::from_secs(30));
     let sink = TestSink::default();
@@ -2732,7 +2620,12 @@ async fn body_budget_is_released_when_request_cancelled_mid_body() {
         IoTimeouts::default(),
     ));
 
-    let stall = futures_util::stream::pending::<Result<Bytes, Infallible>>();
+    use futures_util::StreamExt;
+    let stall = futures_util::stream::iter([
+        Ok::<_, Infallible>(Bytes::from_static(b"abc")),
+        Ok(Bytes::from_static(b"de")),
+    ])
+    .chain(futures_util::stream::pending());
     let req = Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -2744,13 +2637,13 @@ async fn body_budget_is_released_when_request_cancelled_mid_body() {
     let handle = tokio::spawn(async move { send(&app2, req).await });
     for _ in 0..200 {
         tokio::task::yield_now().await;
-        if budget.available() == (1 << 20) - 16 {
+        if budget.available() == budget.capacity() - 5 {
             break;
         }
     }
     assert_eq!(
         budget.available(),
-        (1 << 20) - 16,
+        budget.capacity() - 5,
         "the in-flight body must hold its byte reservation"
     );
     handle.abort();
@@ -2797,7 +2690,7 @@ async fn queued_request_must_reauthenticate_after_token_rotation() {
         p,
         q.clone(),
         Arc::new(TestSink::default()),
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     ));
     let request = Request::builder()
@@ -2844,7 +2737,7 @@ async fn queue_full_and_unauthenticated_are_each_audited_once() {
         vec!["deepseek-chat".to_string()],
         Arc::clone(&writer) as Arc<dyn AuditSink>,
         1 << 20,
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     ));
 
@@ -5396,7 +5289,7 @@ async fn models_endpoint_reflects_the_hot_reloaded_list() {
         pool.clone(),
         queue.clone(),
         Arc::new(TestSink::default()),
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     );
     let app = build_router(state);
@@ -5473,7 +5366,7 @@ async fn hot_reload_updates_new_requests_but_inflight_keeps_old_snapshot() {
         pool.clone(),
         queue.clone(),
         Arc::new(sink.clone()),
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     );
     let app = build_router(state);
@@ -6343,7 +6236,7 @@ async fn normal_stream_completion_releases_the_pump_arc_for_audit_flush() {
         vec!["deepseek-chat".to_string()],
         Arc::clone(&writer) as Arc<dyn AuditSink>,
         1 << 20,
-        budget_for(1 << 20),
+        BodyBudget::new(256 * 1024 * 1024),
         IoTimeouts::default(),
     ));
 

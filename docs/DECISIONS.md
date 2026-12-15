@@ -53,7 +53,7 @@ This document records the decisions that define the gateway contract.
 
 - Bound active requests, queued requests, total accepted connections, request-body memory, model values (256 bytes and configured allowlist), error-body classification, audit buffering, and SSE streams.
 - Reject a full admission queue immediately with `503` and `Retry-After: 1`; apply a finite queue wait deadline.
-- Reserve body-budget permits before buffering a request body and hold them through upstream request construction.
+- Reserve the exact body length before reading a fixed-length request. Charge unknown-length bodies per chunk. Hold reservations through upstream attempts and release them before streaming the response.
 - Apply deadlines independently to HTTP header reads, request bodies, upstream response headers, the first complete SSE event, gaps between committed SSE events, upstream error-body reads, and downstream writes. Global first/inter-event defaults may be overridden per model. nginx independently bounds public TLS and client behavior.
 - Treat the first complete SSE `data:` event as the downstream commit point. Preserve every prefetched byte verbatim under a 256 KiB cap; before commit a silent/broken attempt may fail over, while after commit a silent stream is terminated without changing keys or stitching streams.
 - Reset committed-stream liveness only after parsing a complete event with a `data:` field. Forward comments, keepalives, and event fragments unchanged, but do not let raw transport activity extend the model-activity deadline.
@@ -74,4 +74,4 @@ This document records the decisions that define the gateway contract.
 - In-memory key state resets on process restart.
 - A bounded audit queue may lose records under sustained writer failure.
 - Streaming prevents replay after the first complete SSE event has been committed.
-- The fixed-per-request body reservation is simple and safe but can reduce small-body concurrency when `max_body_bytes` is large.
+- When a chunk cannot fit, return a retryable 503. Waiting with partial bodies could leave concurrent uploads blocking each other.

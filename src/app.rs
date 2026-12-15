@@ -88,11 +88,7 @@ pub fn assemble(cfg: &Config) -> Result<(AppRuntime, Router), BootstrapError> {
         upstream_error_body: cfg.server.upstream_error_body_timeout,
         response_write: cfg.server.response_write_timeout,
     };
-    let body_budget = BodyBudget::new(
-        cfg.limits.max_inflight_body_bytes,
-        u32::try_from(cfg.limits.max_body_bytes)
-            .expect("config validation caps max_body_bytes at u32::MAX"),
-    );
+    let body_budget = BodyBudget::new(cfg.limits.max_inflight_body_bytes);
     let usage_snapshots = UsageSnapshotStore::default();
     let session_routing = Arc::new(
         SessionRouting::open(

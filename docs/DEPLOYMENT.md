@@ -175,7 +175,7 @@ The gateway key set, upstream key set, and model list are hot-reloadable. Listen
 - Ensure `LimitNOFILE` exceeds the orihsus connection cap plus upstream/audit descriptors.
 - Monitor both nginx public connection/rate-limit metrics and orihsus admission, latency, RSS, descriptors, audit warnings, and restart counts.
 - Long SSE responses retain admission permits until completion or cancellation and are additionally capped at one quarter of `limits.max_concurrency` (at least one).
-- Size the global body budget deliberately: each request currently reserves the full per-request body maximum.
+- Size `limits.max_inflight_body_bytes` for the combined payloads held during uploads and upstream attempts. Fixed-length requests wait for their exact size within the body-read deadline. Unknown-length requests reserve each chunk before buffering it and return HTTP 503 with `Retry-After` if it does not fit. The budget excludes allocator overhead and response streams.
 
 ## 9. Upgrade and rollback
 
