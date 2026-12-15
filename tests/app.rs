@@ -13,6 +13,8 @@ use tower::ServiceExt;
 
 fn write_config(dir: &Path, contents: &str) -> std::path::PathBuf {
     let path = dir.join("config.yaml");
+    let sessions = dir.join("sessions.sqlite3");
+    let contents = contents.replace("__SESSION_PATH__", sessions.to_str().unwrap());
     fs::write(&path, contents).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     path
@@ -23,7 +25,7 @@ gateway_token: "gway-secret"
 keys:
   - "key-1"
 session_routing:
-  state_path: "/tmp/orihsus-app-test-sessions.sqlite3"
+  state_path: "__SESSION_PATH__"
 audit:
   path: "/tmp/orihsus-app-test-audit.jsonl"
 "#;
@@ -35,7 +37,7 @@ keys:
 limits:
   queue_wait_timeout_seconds: 300
 session_routing:
-  state_path: "/tmp/orihsus-app-test-sessions.sqlite3"
+  state_path: "__SESSION_PATH__"
 audit:
   path: "__AUDIT_PATH__"
 "#;
